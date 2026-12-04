@@ -1,0 +1,19 @@
+services:
+  dovecot:
+    build: ./tests/docker/dovecot
+    expose:
+      - "143"
+      - "4190"
+
+  roundcube:
+    image: roundcube/roundcubemail:1.6.x-apache
+    ports:
+      - "127.0.0.1::80"
+    environment:
+      ROUNDCUBEMAIL_DEFAULT_HOST: dovecot
+      ROUNDCUBEMAIL_DEFAULT_PORT: "143"
+      ROUNDCUBEMAIL_PLUGINS: archive,zipdownload,managesieve
+    volumes:
+      - ./tests/docker/roundcube/managesieve.inc.php:/var/roundcube/config/managesieve.inc.php:ro
+    depends_on:
+      - dovecot

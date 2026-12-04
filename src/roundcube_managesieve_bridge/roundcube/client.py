@@ -36,7 +36,10 @@ from roundcube_managesieve_bridge.roundcube.parser import (
     parse_raw_script_textarea,
     parse_sieve_extensions,
 )
-from roundcube_managesieve_bridge.security import SecretCredentials
+from roundcube_managesieve_bridge.security import (
+    SecretCredentials,
+    is_loopback_host,
+)
 
 _LOGGER = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -100,12 +103,16 @@ class RoundcubeClient:
                 cafile=str(config.upstream_ca_bundle)
             )
 
+        parsed_base = urlparse(self._base_url)
+        use_env_proxy = not is_loopback_host(parsed_base.hostname or "")
+
         self._http = httpx.AsyncClient(
             follow_redirects=False,
             timeout=config.request_timeout,
             verify=verify,
             headers={"User-Agent": "Roundcube-ManageSieve-Bridge/0.1"},
             transport=transport,
+            trust_env=use_env_proxy,
         )
 
     @property

@@ -76,7 +76,7 @@ systemctl --user enable --now roundcube-managesieve-bridge.service
   ```bash
   sieve-connect --server localhost --port 4190 \
     --user alice@example.com \
-    --sslcacert ~/.local/state/roundcube-managesieve-bridge/starttls-cert.pem \
+    --tlscafile ~/.local/state/roundcube-managesieve-bridge/starttls-cert.pem \
     --list
   ```
 

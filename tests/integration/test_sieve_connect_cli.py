@@ -54,7 +54,7 @@ async def test_sieve_connect_cli_interop(tmp_path: Path) -> None:
                 "alice@example.test",
                 "--passwordfd",
                 "0",
-                "--sslcacert",
+                "--tlscafile",
                 str(cert_path),
                 *extra_args,
             ]
