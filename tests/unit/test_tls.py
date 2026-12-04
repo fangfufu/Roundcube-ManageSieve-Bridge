@@ -7,10 +7,11 @@ import ssl
 import stat
 from pathlib import Path
 
+import pytest
 from cryptography import x509
 
 from roundcube_managesieve_bridge.config import BridgeConfig
-from roundcube_managesieve_bridge.tls import initialise_tls_context
+from roundcube_managesieve_bridge.tls import TlsError, initialise_tls_context
 
 
 def test_auto_tls_generates_ecdsa_cert_with_0600_key(tmp_path: Path) -> None:
@@ -52,3 +53,31 @@ def test_disabled_tls_returns_none(tmp_path: Path) -> None:
         state_dir=tmp_path,
     )
     assert initialise_tls_context(config) is None
+
+
+def test_custom_tls_loads_existing_and_rejects_missing(tmp_path: Path) -> None:
+    auto_cfg = BridgeConfig(
+        roundcube_url="https://mail.example.test",
+        tls_mode="auto",
+        state_dir=tmp_path,
+    )
+    initialise_tls_context(auto_cfg)
+
+    custom_cfg = BridgeConfig(
+        roundcube_url="https://mail.example.test",
+        tls_mode="custom",
+        tls_cert=tmp_path / "starttls-cert.pem",
+        tls_key=tmp_path / "starttls-key.pem",
+        state_dir=tmp_path,
+    )
+    assert isinstance(initialise_tls_context(custom_cfg), ssl.SSLContext)
+
+    bad_cfg = BridgeConfig(
+        roundcube_url="https://mail.example.test",
+        tls_mode="custom",
+        tls_cert=tmp_path / "missing.pem",
+        tls_key=tmp_path / "missing.key",
+        state_dir=tmp_path,
+    )
+    with pytest.raises(TlsError):
+        initialise_tls_context(bad_cfg)

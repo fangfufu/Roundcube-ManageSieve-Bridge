@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import httpx
 import pytest
 
 from roundcube_managesieve_bridge.config import BridgeConfig
@@ -156,5 +157,89 @@ async def test_bad_credentials_and_fault_flags() -> None:
         await client_noraw.authenticate(_alice_creds())
         with pytest.raises(RawEditorDisabledError):
             await client_noraw.put_script("s1", 'require ["fileinto"];\n')
+        with pytest.raises(RawEditorDisabledError):
+            await client_noraw.check_script('require ["fileinto"];\n')
     finally:
         await client_noraw.close()
+
+
+async def test_client_validation_and_missing_targets() -> None:
+    mock = MockRoundcubeServer(disabled_actions=["new_set"])
+    client = _make_client(mock)
+    try:
+        await client.authenticate(_alice_creds())
+        with pytest.raises(ScriptNotFoundError):
+            await client.set_active("missing")
+        with pytest.raises(ScriptNotFoundError):
+            await client.delete_script("missing")
+        with pytest.raises(ScriptNotFoundError):
+            await client.rename_script("missing", "new")
+        with pytest.raises(Exception, match="disabled"):
+            await client.check_script('require ["fileinto"];\n')
+        with pytest.raises(Exception, match="length"):
+            await client.have_space("", 10)
+        with pytest.raises(Exception, match="size"):
+            await client.have_space("ok", -1)
+    finally:
+        await client.close()
+
+
+async def test_client_http_error_and_redirect_branches() -> None:
+    def err_handler(request: httpx.Request) -> httpx.Response:
+        if "login" in str(request.url) and request.method == "GET":
+            return httpx.Response(500, text="Server Error")
+        return httpx.Response(500, text="Server Error")
+
+    client = RoundcubeClient(
+        BridgeConfig(roundcube_url="https://roundcube.example.test"),
+        transport=httpx.MockTransport(err_handler),
+    )
+    try:
+        with pytest.raises(Exception, match="login page"):
+            await client.authenticate(_alice_creds())
+    finally:
+        await client.close()
+
+    def mid_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "_task=login" in url and request.method == "GET":
+            return httpx.Response(
+                200,
+                text='<form><input name="_token" value="t1"></form>',
+                headers={"Set-Cookie": "roundcube_sessid=s1; Path=/"},
+            )
+        if "_task=login" in url and request.method == "POST":
+            return httpx.Response(302, headers={"Location": "/?_task=mail"})
+        if "plugin.managesieve" in url and request.method == "GET":
+            return httpx.Response(
+                200,
+                text='<script>rcmail.set_env({"request_token":"t2"});</script>',
+            )
+        if "_action=keep-alive" in url:
+            return httpx.Response(500, text="Internal Error")
+        if "_action=unauth" in url:
+            return httpx.Response(401, text="Unauthorised")
+        if "_action=plugin.managesieve" in url and request.method == "POST":
+            return httpx.Response(
+                302, headers={"Location": "/?_task=login&_err=session"}
+            )
+        return httpx.Response(404)
+
+    client2 = RoundcubeClient(
+        BridgeConfig(roundcube_url="https://roundcube.example.test"),
+        transport=httpx.MockTransport(mid_handler),
+    )
+    try:
+        await client2.authenticate(_alice_creds())
+        with pytest.raises(Exception, match="HTTP 500"):
+            await client2.keep_alive()
+        with pytest.raises(Exception, match="redirected to login"):
+            await client2._post_json("plugin.managesieve", {})
+        with pytest.raises(Exception, match="unauthorised"):
+            await client2._get_html({"_action": "unauth"})
+        with pytest.raises(Exception, match="rejected"):
+            await client2._post_json("unauth", {})
+        with pytest.raises(Exception, match="HTTP 404"):
+            await client2._get_html({"_task": "settings"})
+    finally:
+        await client2.close()

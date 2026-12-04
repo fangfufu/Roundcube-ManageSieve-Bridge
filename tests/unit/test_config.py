@@ -104,3 +104,31 @@ def test_custom_tls_requires_cert_and_key(tmp_path: Path) -> None:
                 str(tmp_path / "cert.pem"),
             ]
         )
+
+
+def test_missing_config_and_numeric_bounds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ConfigError, match="not found"):
+        load_config(["--config", str(tmp_path / "nope.toml")])
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    cfg = load_config(["--roundcube-url", "https://mail.example.test"])
+    assert cfg.roundcube_url == "https://mail.example.test"
+
+    for flag, val in (
+        ("--max-script-size", "0"),
+        ("--request-timeout", "0"),
+        ("--idle-timeout", "-1"),
+        ("--max-connections", "0"),
+    ):
+        with pytest.raises(ConfigError):
+            load_config(
+                [
+                    "--roundcube-url",
+                    "https://mail.example.test",
+                    flag,
+                    val,
+                ]
+            )

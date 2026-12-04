@@ -99,3 +99,34 @@ async def test_has_buffered_bytes() -> None:
     cmd = await cmd_reader.read_command()
     assert cmd == ParsedCommand("STARTTLS", [])
     assert cmd_reader.has_buffered_bytes() is True
+
+
+@pytest.mark.parametrize(
+    "bad_wire",
+    [
+        b'GETSCRIPT "bad\\xescape"\r\n',
+        b'GETSCRIPT "null\x00byte"\r\n',
+        b'GETSCRIPT "nospace"EXTRA\r\n',
+        b"PUTSCRIPT {abc+}\r\n",
+        b"PUTSCRIPT {3+}trailing\r\n",
+        b"PUTSCRIPT {3+}\r\nabcEXTRA\r\n",
+        b"PUTSCRIPT {5+}\r\nabc",
+        b"NOOP \xff\r\n",
+    ],
+)
+async def test_malformed_wire_inputs(bad_wire: bytes) -> None:
+    cmd_reader = _feed_bytes(bad_wire)
+    with pytest.raises(SyntaxProtocolError):
+        await cmd_reader.read_command()
+
+
+async def test_read_sasl_line_and_lenient_lf() -> None:
+    cmd_reader = _feed_bytes(b"NOOP\n")
+    assert await cmd_reader.read_command() == ParsedCommand("NOOP", [])
+
+    sasl_reader = _feed_bytes(b'"*"\r\n')
+    assert await sasl_reader.read_sasl_line() == "*"
+
+    bad_sasl = _feed_bytes(b'"a" "b"\r\n')
+    with pytest.raises(SyntaxProtocolError):
+        await bad_sasl.read_sasl_line()

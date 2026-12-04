@@ -235,16 +235,224 @@ async def test_full_script_lifecycle_and_concurrent_isolation(
         assert (await r_alice.readline()).startswith(b"OK")
         assert b"\r\n# \xc2\xa3\r\n" in body
 
-        # HAVESPACE & NOOP TAG
+        # HAVESPACE valid & quota, CHECKSCRIPT, PUTSCRIPT quota, & NOOP TAG
+        w_alice.write(b'HAVESPACE "x" 100\r\n')
+        await w_alice.drain()
+        assert (await r_alice.readline()).startswith(b"OK")
+
         w_alice.write(b'HAVESPACE "x" 999999\r\n')
         await w_alice.drain()
         assert (await r_alice.readline()).startswith(b"NO (QUOTA)")
 
+        w_alice.write(b'CHECKSCRIPT "require [\\"fileinto\\"];"\r\n')
+        await w_alice.drain()
+        assert (await r_alice.readline()).startswith(b"OK")
+
+        big_body = "x" * 5000
+        w_alice.write(f'PUTSCRIPT "big" "{big_body}"\r\n'.encode("ascii"))
+        await w_alice.drain()
+        assert (await r_alice.readline()).startswith(b"NO (QUOTA)")
+
+        w_alice.write(b'PUTSCRIPT "bad" "broken;"\r\n')
+        await w_alice.drain()
+        assert b"".join(await _read_until_status(r_alice)).startswith(b"NO")
+
         w_alice.write(b'NOOP "tag-1"\r\n')
         await w_alice.drain()
         assert (await r_alice.readline()).startswith(b'OK (TAG "tag-1")')
+
+        # CAPABILITY, syntax errors, unknown command, and oversized literal
+        w_alice.write(b"CAPABILITY\r\n")
+        await w_alice.drain()
+        caps = b"".join(await _read_until_status(r_alice))
+        assert b'"VERSION" "1.0"' in caps
+
+        for bad_cmd in (
+            b'CAPABILITY "extra"\r\n',
+            b'NOOP "a" "b"\r\n',
+            b'LOGOUT "extra"\r\n',
+            b"STARTTLS\r\n",
+            b'AUTHENTICATE "PLAIN" "x"\r\n',
+            b'UNAUTHENTICATE "extra"\r\n',
+            b'LISTSCRIPTS "extra"\r\n',
+            b"GETSCRIPT\r\n",
+            b"PUTSCRIPT\r\n",
+            b"CHECKSCRIPT\r\n",
+            b"SETACTIVE\r\n",
+            b"DELETESCRIPT\r\n",
+            b"RENAMESCRIPT\r\n",
+            b'HAVESPACE "x" "notint"\r\n',
+            b"UNKNOWNCMD\r\n",
+        ):
+            w_alice.write(bad_cmd)
+            await w_alice.drain()
+            assert (await r_alice.readline()).startswith(b"NO")
+
+        # Oversized literal triggers fatal BYE (QUOTA)
+        w_alice.write(b'PUTSCRIPT "big" {99999+}\r\n')
+        await w_alice.drain()
+        assert (await r_alice.readline()).startswith(b"BYE (QUOTA)")
     finally:
         w_alice.close()
         w_bob.close()
         await w_alice.wait_closed()
         await w_bob.wait_closed()
+
+
+async def test_auth_failure_branches_and_unauthenticated_errors(
+    bridge_server: tuple[ManageSieveServer, MockRoundcubeServer],
+    tmp_path: Path,
+) -> None:
+    server, _ = bridge_server
+    client_ctx = ssl.create_default_context(
+        cafile=str(tmp_path / "starttls-cert.pem")
+    )
+    reader, writer = await asyncio.open_connection(
+        "127.0.0.1", server.bound_port
+    )
+    try:
+        await _read_until_status(reader)
+        writer.write(b"STARTTLS\r\n")
+        await writer.drain()
+        await reader.readline()
+        await writer.start_tls(client_ctx, server_hostname="localhost")
+        await _read_until_status(reader)
+
+        # UNAUTHENTICATE when not authenticated
+        writer.write(b"UNAUTHENTICATE\r\n")
+        await writer.drain()
+        assert (await reader.readline()).startswith(b"NO")
+
+        # Unsupported SASL mechanism, bad Base64, wrong credentials
+        writer.write(b'AUTHENTICATE "LOGIN"\r\n')
+        await writer.drain()
+        assert (await reader.readline()).startswith(b"NO")
+
+        writer.write(b'AUTHENTICATE "PLAIN" "!!!"\r\n')
+        await writer.drain()
+        assert (await reader.readline()).startswith(b"NO")
+
+        bad_tok = _sasl_plain("alice@example.test", "wrong-pass")
+        writer.write(f'AUTHENTICATE "PLAIN" "{bad_tok}"\r\n'.encode("ascii"))
+        await writer.drain()
+        assert (await reader.readline()).startswith(
+            b'NO "Authentication failed"'
+        )
+
+        writer.write(b'AUTHENTICATE "PLAIN" "a" "b"\r\n')
+        await writer.drain()
+        assert (await reader.readline()).startswith(b"NO")
+
+        # 2-RTT SASL followed by immediate EOF
+        writer.write(b'AUTHENTICATE "PLAIN"\r\n')
+        await writer.drain()
+        assert await reader.readline() == b'""\r\n'
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+async def test_session_error_mappings_from_backend(tmp_path: Path) -> None:
+    mock_err = MockRoundcubeServer(filter_conn_error=True)
+    cfg = BridgeConfig(
+        roundcube_url="https://roundcube.example.test",
+        listen_host="127.0.0.1",
+        listen_port=0,
+        tls_mode="disabled",
+        allow_insecure_auth=True,
+        state_dir=tmp_path,
+    )
+    server_err = ManageSieveServer(
+        config=cfg,
+        backend_factory=lambda c: RoundcubeClient(
+            c, transport=mock_err.make_transport()
+        ),
+    )
+    await server_err.start()
+    try:
+        r, w = await asyncio.open_connection("127.0.0.1", server_err.bound_port)
+        await _read_until_status(r)
+        tok = _sasl_plain("alice@example.test", "alice-pass")
+        w.write(f'AUTHENTICATE "PLAIN" "{tok}"\r\n'.encode("ascii"))
+        await w.drain()
+        assert (await r.readline()).startswith(b"NO (TRYLATER)")
+        w.close()
+        await w.wait_closed()
+    finally:
+        await server_err.stop()
+
+    mock_noraw = MockRoundcubeServer(raw_sieve_editor=False)
+    server_noraw = ManageSieveServer(
+        config=cfg,
+        backend_factory=lambda c: RoundcubeClient(
+            c, transport=mock_noraw.make_transport()
+        ),
+    )
+    await server_noraw.start()
+    try:
+        r, w = await asyncio.open_connection(
+            "127.0.0.1", server_noraw.bound_port
+        )
+        await _read_until_status(r)
+        tok = _sasl_plain("alice@example.test", "alice-pass")
+        w.write(f'AUTHENTICATE "PLAIN" "{tok}"\r\n'.encode("ascii"))
+        await w.drain()
+        assert (await r.readline()).startswith(b"OK")
+
+        w.write(b'DELETESCRIPT "missing"\r\n')
+        await w.drain()
+        assert (await r.readline()).startswith(b"NO (NONEXISTENT)")
+
+        w.write(b'PUTSCRIPT "s1" "require [\\"fileinto\\"];"\r\n')
+        await w.drain()
+        assert (await r.readline()).startswith(b"NO")
+
+        # Expired session where re-auth also fails triggers BYE (TRYLATER)
+        mock_noraw.users["alice@example.test"] = "changed-pass"
+        mock_noraw.expire_all_sessions()
+        w.write(b"LISTSCRIPTS\r\n")
+        await w.drain()
+        assert (await r.readline()).startswith(b"BYE (TRYLATER)")
+        w.close()
+        await w.wait_closed()
+    finally:
+        await server_noraw.stop()
+
+
+async def test_max_connections_and_idle_timeout(tmp_path: Path) -> None:
+    mock = MockRoundcubeServer()
+    config = BridgeConfig(
+        roundcube_url="https://roundcube.example.test",
+        listen_host="127.0.0.1",
+        listen_port=0,
+        tls_mode="disabled",
+        allow_insecure_auth=True,
+        idle_timeout=0.1,
+        max_connections=1,
+        state_dir=tmp_path,
+    )
+    server = ManageSieveServer(
+        config=config,
+        backend_factory=lambda cfg: RoundcubeClient(
+            cfg, transport=mock.make_transport()
+        ),
+    )
+    await server.start()
+    try:
+        r1, w1 = await asyncio.open_connection("127.0.0.1", server.bound_port)
+        await _read_until_status(r1)
+
+        # Second connection exceeds max_connections=1
+        r2, w2 = await asyncio.open_connection("127.0.0.1", server.bound_port)
+        resp2 = await r2.readline()
+        assert resp2.startswith(b"BYE (TRYLATER)")
+        w2.close()
+        await w2.wait_closed()
+
+        # First connection hits idle_timeout=0.1
+        bye1 = await r1.readline()
+        assert bye1.startswith(b"BYE (TRYLATER)")
+        w1.close()
+        await w1.wait_closed()
+    finally:
+        await server.stop()

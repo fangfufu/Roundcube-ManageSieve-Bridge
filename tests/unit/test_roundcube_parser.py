@@ -155,3 +155,23 @@ def test_parse_sieve_extensions() -> None:
         "index",
         "comparator-i;ascii-numeric",
     }.issubset(exts)
+
+
+def test_parser_edge_cases_kolab_multi_active_and_bad_json() -> None:
+    kolab_html = (
+        '<table id="filtersetslist"><tbody>'
+        '<tr id="rcmrowS0"><td class="name">a</td></tr>'
+        '<tr id="rcmrowS1"><td class="name">b</td></tr>'
+        "</tbody></table>"
+        '<script>rcmail.set_env({"filterconnerror":true});</script>'
+    )
+    env, sets = parse_filter_sets(kolab_html)
+    assert env.filter_conn_error is True
+    assert sets == [ScriptSet("a", True), ScriptSet("b", False)]
+
+    with pytest.raises(RoundcubeParseError):
+        parse_json_response("{not-json")
+    with pytest.raises(RoundcubeParseError):
+        parse_json_response("[]")
+    with pytest.raises(RoundcubeParseError):
+        parse_raw_script_textarea("<html><body>no textarea</body></html>")
