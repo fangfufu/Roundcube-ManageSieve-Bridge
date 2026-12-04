@@ -109,6 +109,7 @@ Roundcube-ManageSieve-Bridge/
 ├── LICENSE
 ├── README.md
 ├── config.example.toml
+├── docker-compose.test.yml
 ├── pyproject.toml
 ├── contrib/
 │   └── roundcube-managesieve-bridge.service
@@ -139,6 +140,15 @@ Roundcube-ManageSieve-Bridge/
 │           └── client.py
 └── tests/
     ├── conftest.py
+    ├── docker/
+    │   ├── dovecot/
+    │   │   ├── Dockerfile
+    │   │   ├── dovecot.conf
+    │   │   └── users
+    │   ├── roundcube/
+    │   │   └── managesieve.inc.php
+    │   └── sieve-connect/
+    │       └── Dockerfile
     ├── fixtures/
     │   ├── mock_roundcube.py
     │   └── html/
@@ -158,11 +168,13 @@ Roundcube-ManageSieve-Bridge/
     │   ├── test_formatter.py
     │   ├── test_sasl.py
     │   └── test_roundcube_parser.py
-    └── integration/
-        ├── test_roundcube_client.py
-        ├── test_rfc5804_compliance.py
-        ├── test_sievelib_interop.py
-        └── test_sieve_connect_cli.py
+    ├── integration/
+    │   ├── test_roundcube_client.py
+    │   ├── test_rfc5804_compliance.py
+    │   ├── test_sievelib_interop.py
+    │   └── test_sieve_connect_cli.py
+    └── e2e/
+        └── test_docker_live_stack.py
 ```
 
 ### 3.1 `pyproject.toml` Specification
@@ -186,6 +198,9 @@ Configure `pyproject.toml` with:
   - `python_version = "3.12"`, `strict = true`, `mypy_path = "src"`.
 - `[tool.pytest.ini_options]`:
   - `asyncio_mode = "auto"`, `testpaths = ["tests"]`.
+  - `addopts = "-m 'not docker'"` so standard `uv run pytest` executes in under
+    2 seconds without requiring running containers.
+  - `markers = ["docker: live end-to-end tests using Roundcube + Dovecot"]`.
 
 ### 3.2 Module Responsibilities & Key Interfaces
 
@@ -909,9 +924,73 @@ faithfully models real Roundcube behaviour:
      `connect`, `listscripts`, `putscript`, `getscript`, `checkscript`,
      `setactive`, `renamescript`, `deletescript`, `havespace`, and `logout`.
 3. **`test_sieve_connect_cli.py`:**
-   - Auto-discovered via `shutil.which("sieve-connect")` (cleanly skipped if the
-     `sieve-connect` Perl binary is not installed in the test environment),
-     testing `--localsieve` upload, `--list`, `--download`, and `--checkscript`.
+   - Uses host `shutil.which("sieve-connect")` if installed, or falls back to
+     the disposable `debian:trixie-slim` `sieve-connect` image when Docker is
+     available (skipping cleanly if neither is present). Passes credentials via
+     `--passwordfd 0` over `stdin` (never CLI flags) to test `--list`,
+     `--localsieve` upload, and `--download`.
+
+### 7.4 Layer 4 — Live Docker E2E Stack (`docker-compose.test.yml`)
+To validate against genuine PHP Roundcube, PEAR `Net_Sieve`, and Dovecot
+Pigeonhole without requiring external accounts or host-installed Sieve clients,
+provide a self-contained Docker Compose stack (`tests/e2e/`):
+
+1. **Internal Mail + Sieve Server (`dovecot`, `tests/docker/dovecot/`):**
+   - Built from `alpine:3.20` (`apk add --no-cache dovecot`
+     `dovecot-pigeonhole-plugin`, pinning stable Dovecot `2.3.x` configuration
+     syntax rather than floating `dovecot/dovecot:latest`).
+   - Standalone `/etc/dovecot/dovecot.conf` enabling `protocols = imap sieve`,
+     `ssl = no`, `disable_plaintext_auth = no` (isolated Docker bridge network
+     only), static `vmail` (`uid=1000`) maildirs under `/srv/mail/%u`, and
+     `sieve = file:~/sieve;active=~/.dovecot.sieve`.
+   - `/etc/dovecot/users` (`passwd-file` with `scheme=PLAIN`) pre-seeding two
+     test mailboxes: `alice@example.test` and `bob@example.test`.
+   - Exposes ports `143` and `4190` **exclusively on the internal Compose
+     network** (`expose:`, **no** host `ports:` mapping), faithfully reproducing
+     a firewalled port `4190` mail host.
+2. **Real Roundcube Instance (`roundcube` service):**
+   - Image: `roundcube/roundcubemail:1.6.x-apache` using built-in SQLite (zero
+     external database container required).
+   - Published strictly on `127.0.0.1:34521:80` (matching the repository's port
+     `34521` rule).
+   - Environment variables:
+     - `ROUNDCUBEMAIL_DEFAULT_HOST=dovecot`
+     - `ROUNDCUBEMAIL_DEFAULT_PORT=143`
+     - `ROUNDCUBEMAIL_PLUGINS=archive,zipdownload,managesieve`
+   - Bind-mounts `./tests/docker/roundcube/managesieve.inc.php` to
+     `/var/roundcube/config/managesieve.inc.php:ro` (auto-included by the
+     official entrypoint):
+     ```php
+     <?php
+     $config['managesieve_host'] = 'dovecot:4190';
+     $config['managesieve_auth_type'] = 'PLAIN';
+     $config['managesieve_raw_editor'] = true;
+     ```
+3. **Containerised `sieve-connect` Client (`tests/docker/sieve-connect/`):**
+   - Tiny `debian:trixie-slim` `Dockerfile` installing `sieve-connect` and
+     `ca-certificates` (`ENTRYPOINT ["sieve-connect"]`).
+   - Executed on demand with `docker run --rm -i --network host`, trusting the
+     bridge's generated self-signed PEM certificate via `--sslcacert` and
+     reading the user password from `stdin` via `--passwordfd 0`.
+4. **Live Suite (`tests/e2e/test_docker_live_stack.py`):** Marked with
+   `@pytest.mark.docker`:
+   - Fixture brings up `docker compose -f docker-compose.test.yml up -d --build`
+     (tearing down with `down -v`), polling
+     `http://127.0.0.1:34521/?_task=login`
+     until ready, then launches `roundcube-managesieve-bridge` in-process with
+     `--roundcube-url http://127.0.0.1:34521 --allow-insecure-upstream-http`.
+   - Exercises both `sievelib.managesieve.Client` (from `.venv`) and the
+     containerised `sieve-connect` CLI through the bridge:
+     - Full script upload, UTF-8 download comparison, `SETACTIVE`,
+       `DELETESCRIPT` (`NO (ACTIVE)` guard + inactive delete), `RENAMESCRIPT` of
+       an active script, and `CHECKSCRIPT`.
+     - Genuine Pigeonhole syntax error propagation (verifying line numbers from
+       Dovecot's Sieve compiler reach the ManageSieve client).
+     - Filesystem ground-truth assertion (`docker compose exec -T dovecot`
+       checking `/srv/mail/alice@example.test/sieve/` and the `~/.dovecot.sieve`
+       active symlink directly).
+     - Multi-user session isolation (`alice@example.test` vs
+       `bob@example.test`).
 
 ---
 
@@ -988,13 +1067,25 @@ Execute these milestones sequentially. Run `ruff check`, `ruff format --check`,
 - **Verification:** `uv run roundcube-managesieve-bridge --help`
 - **Commit:** `docs: add cli daemon, systemd unit, and readme`
 
-### Milestone 7: Final Quality, Type, Coverage, & Rule Audit
+### Milestone 7: Live Docker Stack (`Roundcube` + `Dovecot` + `sieve-connect`)
+- **Goal:** Build and pass the live containerised end-to-end suite against real
+  Roundcube `1.6.x` (`127.0.0.1:34521`) and internal Dovecot Pigeonhole using
+  both `sievelib` and containerised `sieve-connect`.
+- **Files:** `docker-compose.test.yml`, `tests/docker/dovecot/*`,
+  `tests/docker/roundcube/managesieve.inc.php`,
+  `tests/docker/sieve-connect/Dockerfile`,
+  `tests/e2e/test_docker_live_stack.py`.
+- **Verification:** `uv run pytest -m docker -v`
+- **Commit:** `test(e2e): add docker roundcube and dovecot stack`
+
+### Milestone 8: Final Quality, Type, Coverage, & Rule Audit
 - **Goal:** Achieve `>= 90%` test coverage, zero `mypy --strict` errors, zero
-  `ruff` lint/format issues at 80 columns, and 100% British English and
-  80-column compliance across all repository files.
+  `ruff` lint/format issues at 80 columns, passing live Docker E2E tests, and
+  100% British English and 80-column compliance across all repository files.
 - **Verification:**
   - `uv run ruff check src tests`
   - `uv run ruff format --check src tests`
   - `uv run mypy src tests`
   - `uv run pytest --cov=roundcube_managesieve_bridge --cov-fail-under=90`
+  - `uv run pytest -m docker`
 - **Commit:** `test: finalise compliance and coverage checks`
