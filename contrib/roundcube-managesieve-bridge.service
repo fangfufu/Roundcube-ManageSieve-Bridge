@@ -1,0 +1,18 @@
+[Unit]
+Description=Roundcube ManageSieve Bridge Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/roundcube-managesieve-bridge \
+  --config %E/roundcube-managesieve-bridge/config.toml
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=%S/roundcube-managesieve-bridge
+
+[Install]
+WantedBy=default.target

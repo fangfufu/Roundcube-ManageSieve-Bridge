@@ -1,0 +1,43 @@
+# Example configuration for roundcube-managesieve-bridge
+# Default location: $XDG_CONFIG_HOME/roundcube-managesieve-bridge/config.toml
+
+# Local TCP address and port to listen on
+listen = "127.0.0.1:4190"
+
+# Base URL of the remote Roundcube webmail instance (required, must be HTTPS)
+roundcube_url = "https://webmail.example.com/roundcube"
+
+# Optional _host selector value for multi-host Roundcube logins
+# roundcube_host = "imap.example.com"
+
+# Local STARTTLS mode: "auto", "custom", or "disabled"
+tls_mode = "auto"
+
+# Custom PEM certificate and key (required when tls_mode = "custom")
+# tls_cert = "/path/to/cert.pem"
+# tls_key = "/path/to/key.pem"
+
+# Allow SASL PLAIN without STARTTLS (permitted on loopback addresses only)
+allow_insecure_auth = false
+
+# Allow http:// upstream Roundcube URL (local testing only)
+allow_insecure_upstream_http = false
+
+# Optional custom CA PEM bundle for verifying the upstream Roundcube HTTPS cert
+# upstream_ca_bundle = "/path/to/ca-bundle.pem"
+
+# Probe Roundcube's filter UI post-login to refine advertised SIEVE extensions
+probe_extensions = true
+
+# Maximum Sieve script upload size in bytes (default: 1 MiB)
+max_script_size = 1048576
+
+# Per-HTTP-request timeout and client TCP idle timeout (seconds)
+request_timeout = 30.0
+idle_timeout = 1800.0
+
+# Maximum concurrent TCP client sessions
+max_connections = 16
+
+# Logging level: "DEBUG", "INFO", "WARNING", or "ERROR"
+log_level = "INFO"
