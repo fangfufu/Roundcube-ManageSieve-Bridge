@@ -238,11 +238,12 @@ class RoundcubeClient:
         self,
         action: str,
         data: dict[str, str],
+        task: str = "settings",
     ) -> JsonActionResponse:
         token = self._env.request_token or ""
         payload = {
             **data,
-            "_task": "settings",
+            "_task": task,
             "_action": action,
             "_remote": "1",
             "_token": token,
@@ -250,7 +251,7 @@ class RoundcubeClient:
         try:
             resp = await self._http.post(
                 self._active_base_url,
-                params={"_task": "settings", "_action": action},
+                params={"_task": task, "_action": action},
                 data=payload,
                 headers={"X-Roundcube-Request": token},
             )
@@ -565,7 +566,7 @@ class RoundcubeClient:
         """Send a lightweight keep-alive ping to Roundcube."""
 
         async def _op() -> None:
-            await self._post_json("keep-alive", {})
+            await self._post_json("keep-alive", {}, task="utils")
 
         await self._with_relogin(_op)
 

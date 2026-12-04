@@ -378,6 +378,71 @@ class ManageSieveSession:
                 await self._send(format_script_response(body))
                 return
 
+            if name == "PUTSCRIPT":
+                if len(args) != 2:
+                    await self._send(format_no(message="Syntax error"))
+                    return
+                if len(args[1].encode("utf-8")) > self._config.max_script_size:
+                    await self._send(
+                        format_no(
+                            code="QUOTA",
+                            message="Script exceeds maximum size",
+                        )
+                    )
+                    return
+                await self._backend.put_script(args[0], args[1])
+                await self._send(format_ok(message="Putscript completed"))
+                return
+
+            if name == "CHECKSCRIPT":
+                if len(args) != 1:
+                    await self._send(format_no(message="Syntax error"))
+                    return
+                await self._backend.check_script(args[0])
+                await self._send(format_ok(message="Script syntax valid"))
+                return
+
+            if name == "SETACTIVE":
+                if len(args) != 1:
+                    await self._send(format_no(message="Syntax error"))
+                    return
+                await self._backend.set_active(args[0])
+                await self._send(format_ok(message="Setactive completed"))
+                return
+
+            if name == "DELETESCRIPT":
+                if len(args) != 1:
+                    await self._send(format_no(message="Syntax error"))
+                    return
+                await self._backend.delete_script(args[0])
+                await self._send(format_ok(message="Deletescript completed"))
+                return
+
+            if name == "RENAMESCRIPT":
+                if len(args) != 2:
+                    await self._send(format_no(message="Syntax error"))
+                    return
+                await self._backend.rename_script(args[0], args[1])
+                await self._send(format_ok(message="Renamescript completed"))
+                return
+
+            if name == "HAVESPACE":
+                if len(args) != 2 or not args[1].isdigit():
+                    await self._send(format_no(message="Syntax error"))
+                    return
+                size = int(args[1])
+                if size > self._config.max_script_size:
+                    await self._send(
+                        format_no(
+                            code="QUOTA",
+                            message="Script exceeds maximum allowed size",
+                        )
+                    )
+                    return
+                await self._backend.have_space(args[0], size)
+                await self._send(format_ok(message="Space available"))
+                return
+
             await self._send(format_no(message=f"Unknown command {name}"))
         except RoundcubeSessionExpiredError:
             await self._send(
