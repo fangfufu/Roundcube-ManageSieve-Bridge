@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html>
+<head><title>Raw Sieve Editor</title></head>
+<body>
+<form name="rawfiltersetform" method="post" action="./?_task=settings">
+  <textarea id="rawfiltersettxt" name="rawsetcontent">require ["fileinto"];
+if header :contains "Subject" "Alert" {
+  fileinto "Alerts";
+}</textarea>
+</form>
+<script>
+rcmail.set_env({"request_token":"req-tok-raw-5","raw_sieve_editor":true});
+</script>
+</body>
+</html>

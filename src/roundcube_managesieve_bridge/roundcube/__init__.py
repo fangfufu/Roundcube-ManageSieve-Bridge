@@ -1,0 +1,1 @@
+"""Roundcube webmail adapter package."""

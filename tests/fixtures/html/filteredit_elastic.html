@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html>
+<head><title>Filter Editor</title></head>
+<body>
+<form id="filterform">
+  <div id="rule_mime0"></div>
+  <div id="rule_index_div0"></div>
+  <select name="_header[0]">
+    <option value="envelope">Envelope</option>
+    <option value="body">Body</option>
+    <option value="date">Date</option>
+    <option value="message">Duplicate</option>
+    <option value="spamtest">Spamtest</option>
+  </select>
+  <select name="_rule_op[0]">
+    <option value="regex">matches regex</option>
+    <option value="count-gt">count greater than</option>
+    <option value="i;ascii-numeric">ascii-numeric</option>
+    <option value="user">subaddress user</option>
+  </select>
+  <select name="_action_type[0]">
+    <option value="fileinto">Move to</option>
+    <option value="fileinto_copy">Copy to</option>
+    <option value="reject">Reject</option>
+    <option value="vacation">Vacation</option>
+    <option value="setflag">Set flags</option>
+    <option value="addheader">Add header</option>
+    <option value="set">Set variable</option>
+    <option value="notify">Notify</option>
+  </select>
+  <div id="action_notifyfrom0"></div>
+  <select name="_action_interval_type[0]">
+    <option value="days">days</option>
+    <option value="seconds">seconds</option>
+  </select>
+</form>
+</body>
+</html>

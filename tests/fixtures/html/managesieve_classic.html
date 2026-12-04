@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html>
+<head><title>Roundcube Webmail :: Filters</title></head>
+<body>
+<table id="filtersetslist">
+  <tbody>
+    <tr id="rcmrowS0" class="disabled"><td class="name">old</td></tr>
+    <tr id="rcmrowS1"><td class="name">main</td></tr>
+  </tbody>
+</table>
+<script>
+rcmail.set_env({
+  "task": "settings",
+  "request_token": "req-tok-classic-3",
+  "raw_sieve_editor": false,
+  "filtersets": {"S0": "old", "S1": "main"},
+  "currentset": "main"
+});
+</script>
+</body>
+</html>

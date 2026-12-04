@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><title>Roundcube Webmail :: Filters</title></head>
+<body>
+<div id="filtersets-box">
+  <table id="filtersetslist" class="listing">
+    <tbody>
+      <tr id="rcmrowS0" class="disabled">
+        <td class="name">vacation</td>
+      </tr>
+      <tr id="rcmrowS1">
+        <td class="name">managesieve</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+<script>
+rcmail.set_env({
+  "task": "settings",
+  "request_token": "req-tok-elastic-1",
+  "raw_sieve_editor": true,
+  "managesieve_disabled_actions": [],
+  "managesieve_no_set_list": false,
+  "filtersets": {"S0": "vacation", "S1": "managesieve"},
+  "currentset": "managesieve",
+  "filterconnerror": false
+});
+</script>
+</body>
+</html>

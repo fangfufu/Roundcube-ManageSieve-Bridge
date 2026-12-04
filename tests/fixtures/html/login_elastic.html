@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><title>Roundcube Webmail :: Welcome to Roundcube Webmail</title></head>
+<body class="task-login action-none">
+<div id="layout-content">
+  <form id="login-form" name="form" method="post" action="./?_task=login">
+    <input type="hidden" name="_token" value="elastic-login-token-123">
+    <input type="hidden" name="_task" value="login">
+    <input type="hidden" name="_action" value="login">
+    <input type="hidden" name="_timezone" value="_default_">
+    <input type="hidden" name="_url" value="">
+    <input type="hidden" name="_host" value="imap.example.test">
+    <input name="_user" id="rcmloginuser" type="text">
+    <input name="_pass" id="rcmloginpwd" type="password">
+    <button type="submit">Login</button>
+  </form>
+</div>
+<script>
+rcmail.set_env({"task":"login","request_token":"elastic-login-token-123"});
+</script>
+</body>
+</html>
