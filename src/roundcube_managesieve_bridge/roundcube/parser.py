@@ -11,9 +11,11 @@ from bs4 import BeautifulSoup, Tag
 
 from roundcube_managesieve_bridge.roundcube.errors import RoundcubeParseError
 from roundcube_managesieve_bridge.roundcube.models import (
+    FormCapabilities,
     JsonActionResponse,
     LoginPageData,
     RoundcubeEnv,
+    RuleSummary,
     ScriptSet,
     SieveDiagnostic,
 )
@@ -299,3 +301,84 @@ def parse_sieve_extensions(html_text: str) -> set[str]:
         extensions.add("index")
 
     return extensions
+
+
+def parse_form_capabilities(html_text: str) -> FormCapabilities:
+    """Extract extensions, redirect domains, and notify methods from HTML."""
+    extensions = frozenset(parse_sieve_extensions(html_text))
+    soup = BeautifulSoup(html_text, "html.parser")
+
+    redirect_domains: list[str] = []
+    domain_select = soup.find(
+        "select", attrs={"name": "_action_target_domain[0]"}
+    )
+    if isinstance(domain_select, Tag):
+        for opt in domain_select.find_all("option"):
+            if isinstance(opt, Tag) and opt.get("value") is not None:
+                val = str(opt["value"]).strip()
+                if val:
+                    redirect_domains.append(val)
+
+    notify_methods: list[str] = []
+    notify_select = soup.find(
+        "select", attrs={"name": "_action_notifymethod[0]"}
+    )
+    if isinstance(notify_select, Tag):
+        for opt in notify_select.find_all("option"):
+            if isinstance(opt, Tag) and opt.get("value") is not None:
+                val = str(opt["value"]).strip().lower()
+                if val:
+                    notify_methods.append(val)
+
+    return FormCapabilities(
+        extensions=extensions,
+        redirect_domains=tuple(redirect_domains),
+        notify_methods=tuple(notify_methods) if notify_methods else ("mailto",),
+    )
+
+
+def parse_rule_list_from_exec(exec_js: str) -> list[RuleSummary]:
+    """Extract rule list from ``managesieve_updatelist("list", ...)`` JS."""
+    marker = 'managesieve_updatelist("list",'
+    idx = exec_js.find(marker)
+    if idx == -1:
+        marker_sq = "managesieve_updatelist('list',"
+        idx = exec_js.find(marker_sq)
+        if idx == -1:
+            return []
+        start = idx + len(marker_sq)
+    else:
+        start = idx + len(marker)
+
+    while start < len(exec_js) and exec_js[start].isspace():
+        start += 1
+    if start >= len(exec_js) or exec_js[start] != "{":
+        return []
+
+    try:
+        payload, _ = json.JSONDecoder().raw_decode(exec_js, start)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(payload, dict):
+        return []
+    raw_list = payload.get("list")
+    if not isinstance(raw_list, list):
+        return []
+
+    rules: list[RuleSummary] = []
+    for item in raw_list:
+        if not isinstance(item, dict):
+            continue
+        raw_id = item.get("id")
+        if raw_id is None:
+            continue
+        try:
+            fid = int(raw_id)
+        except (TypeError, ValueError):
+            continue
+        name = str(item.get("name") or f"#{fid + 1}")
+        cls = str(item.get("class") or "")
+        rules.append(
+            RuleSummary(fid=fid, name=name, disabled=("disabled" in cls))
+        )
+    return rules

@@ -29,6 +29,9 @@ allow_insecure_upstream_http = false
 # Probe Roundcube's filter UI post-login to refine advertised SIEVE extensions
 probe_extensions = true
 
+# Fallback when Roundcube disables raw_sieve_editor: "rules" or "disabled"
+raw_editor_fallback = "rules"
+
 # Maximum Sieve script upload size in bytes (default: 1 MiB)
 max_script_size = 1048576
 

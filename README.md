@@ -18,6 +18,10 @@ standard ManageSieve clients (`sieve-connect`, Python `sievelib`, Thunderbird's
 - **Roundcube Skin Compatibility:** Supports Roundcube 1.4–1.7 across
   `elastic`, `larry`, and `classic` skins, `use_secure_urls`, and transparent
   re-authentication on session expiry.
+- **Rule-Based Raw-Editor Emulation:** When `managesieve_raw_editor` is
+  disabled on the Roundcube server, automatically translates Sieve scripts to
+  and from Roundcube's structured filter-rule endpoints (`raw_editor_fallback =
+  "rules"` by default, or `"disabled"` to reject with `NO`).
 - **Automatic Local STARTTLS:** Generates and caches a local ECDSA P-256
   self-signed certificate (`0600` private key) in
   `$XDG_STATE_HOME/roundcube-managesieve-bridge/`.

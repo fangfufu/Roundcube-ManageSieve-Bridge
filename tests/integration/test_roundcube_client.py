@@ -152,7 +152,13 @@ async def test_bad_credentials_and_fault_flags() -> None:
         await client_err.close()
 
     mock_noraw = MockRoundcubeServer(raw_sieve_editor=False)
-    client_noraw = _make_client(mock_noraw)
+    cfg_disabled = BridgeConfig(
+        roundcube_url=mock_noraw.base_url,
+        raw_editor_fallback="disabled",
+    )
+    client_noraw = RoundcubeClient(
+        cfg_disabled, transport=mock_noraw.make_transport()
+    )
     try:
         await client_noraw.authenticate(_alice_creds())
         with pytest.raises(RawEditorDisabledError):

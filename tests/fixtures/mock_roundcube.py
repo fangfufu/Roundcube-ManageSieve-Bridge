@@ -13,6 +13,39 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 from sievelib.parser import Parser as SieveParser
 
+from roundcube_managesieve_bridge.sieve import (
+    RoundcubeRule,
+    compile_sieve_to_rules,
+    serialise_rules_to_sieve,
+)
+from roundcube_managesieve_bridge.sieve.ir import (
+    AddheaderAction,
+    AddressTest,
+    BodyTest,
+    DateTest,
+    DeleteheaderAction,
+    DuplicateTest,
+    ExistsTest,
+    FileintoAction,
+    FlagAction,
+    HeaderTest,
+    NotifyAction,
+    RedirectAction,
+    RejectAction,
+    RuleAction,
+    RuleTest,
+    SetAction,
+    SimpleAction,
+    SizeTest,
+    SpamtestTest,
+    StringTest,
+    VacationAction,
+)
+from roundcube_managesieve_bridge.sieve.utf7_imap import (
+    decode_utf7_imap,
+    encode_utf7_imap,
+)
+
 
 @dataclass(slots=True)
 class _Session:
@@ -42,6 +75,7 @@ class MockRoundcubeServer:
     no_set_list: bool = False
     filter_conn_error: bool = False
     required_host: str | None = None
+    max_sets: int | None = None
     sessions: dict[str, _Session] = field(default_factory=dict)
     _server: asyncio.Server | None = None
     base_url: str = "https://roundcube.example.test"
@@ -206,16 +240,12 @@ class MockRoundcubeServer:
         parsed = urlparse(raw_target)
         path = parsed.path or "/"
         query = {k: v[-1] for k, v in parse_qs(parsed.query).items()}
-        form = (
-            {
-                k: v[-1]
-                for k, v in parse_qs(
-                    body.decode("utf-8"), keep_blank_values=True
-                ).items()
-            }
+        form_multi = (
+            parse_qs(body.decode("utf-8"), keep_blank_values=True)
             if method == "POST" and body
             else {}
         )
+        form = {k: v[-1] for k, v in form_multi.items()}
         params = {**query, **form}
         task = params.get("_task", "")
         action = params.get("_action", "")
@@ -401,19 +431,29 @@ class MockRoundcubeServer:
                     page.encode("utf-8"),
                 )
             if params.get("_framed") == "1":
+                set_name = params.get("_set", "")
+                fid_raw = params.get("_fid", "")
+                if set_name and fid_raw.isdigit():
+                    return (
+                        200,
+                        [("Content-Type", "text/html; charset=utf-8")],
+                        self._render_rule_form_html(
+                            user, set_name, int(fid_raw)
+                        ).encode("utf-8"),
+                    )
                 return (
                     200,
                     [("Content-Type", "text/html; charset=utf-8")],
                     self._render_filteredit_html().encode("utf-8"),
                 )
 
-        # Save / Create / Copy set
+        # Save / Create / Copy set / Save filter rule
         if (
             method == "POST"
             and task == "settings"
             and action == "plugin.managesieve-save"
         ):
-            return self._handle_save(user, params)
+            return self._handle_save(user, params, form_multi)
 
         # Save raw script
         if (
@@ -433,15 +473,38 @@ class MockRoundcubeServer:
 
         return (404, [("Content-Type", "text/plain")], b"Not Found")
 
+    def _parse_user_rules(
+        self, user: str, set_name: str
+    ) -> list[RoundcubeRule]:
+        body = self.scripts[user].get(set_name, "")
+        if not body.strip() or body.strip() == "/* empty script */":
+            return []
+        return compile_sieve_to_rules(body)
+
+    def _save_user_rules(
+        self, user: str, set_name: str, rules: list[RoundcubeRule]
+    ) -> None:
+        self.scripts[user][set_name] = (
+            serialise_rules_to_sieve(rules) or "/* empty script */\n"
+        )
+
     def _handle_save(
-        self, user: str, params: dict[str, str]
+        self,
+        user: str,
+        params: dict[str, str],
+        form_multi: dict[str, list[str]],
     ) -> tuple[int, list[tuple[str, str]], bytes]:
         if params.get("_newset") != "1":
-            return self._json_error(
-                "plugin.managesieve-save", "Unsupported save mode"
-            )
+            return self._handle_rule_save(user, params, form_multi)
         new_name = params.get("_name", "")
         source_mode = params.get("_from", "none")
+        if (
+            self.max_sets is not None
+            and len(self.scripts[user]) >= self.max_sets
+        ):
+            return self._json_error(
+                "plugin.managesieve-save", "Maximum number of sets reached"
+            )
         if not new_name or new_name in self.scripts[user]:
             return self._json_error(
                 "plugin.managesieve-save", "Filter set already exists"
@@ -537,6 +600,46 @@ class MockRoundcubeServer:
             exec_js = (
                 'this.managesieve_updatelist("setact",'
                 f'{{"name":{json.dumps(target)},"active":false}});'
+            )
+            return self._json_ok("plugin.managesieve-action", exec_js)
+        if act == "list":
+            target = params.get("_set") or self.active_scripts.get(user) or ""
+            rules = (
+                self._parse_user_rules(user, target)
+                if target in self.scripts[user]
+                else []
+            )
+            listing = [
+                {
+                    "id": idx,
+                    "name": r.name or f"#{idx + 1}",
+                    "class": "" if r.enabled else "disabled",
+                }
+                for idx, r in enumerate(rules)
+            ]
+            exec_js = (
+                'this.managesieve_updatelist("list",'
+                f"{json.dumps({'list': listing})});"
+            )
+            return self._json_ok("plugin.managesieve-action", exec_js)
+        if act == "delete":
+            target = params.get("_set") or self.active_scripts.get(user) or ""
+            fid_raw = params.get("_fid", "")
+            if target not in self.scripts[user] or not fid_raw.isdigit():
+                return self._json_error(
+                    "plugin.managesieve-action", "Filter not found"
+                )
+            fid = int(fid_raw)
+            rules = self._parse_user_rules(user, target)
+            if not (0 <= fid < len(rules)):
+                return self._json_error(
+                    "plugin.managesieve-action", "Filter not found"
+                )
+            del rules[fid]
+            self._save_user_rules(user, target, rules)
+            exec_js = (
+                'this.managesieve_updatelist("del",'
+                f'{{"id":{json.dumps(str(fid))}}});'
             )
             return self._json_ok("plugin.managesieve-action", exec_js)
         if act == "setdel":
@@ -644,7 +747,355 @@ class MockRoundcubeServer:
             "<html><body><form>"
             '<select name="_action_type[0]">'
             '<option value="fileinto">Move to</option>'
+            '<option value="fileinto_copy">Copy to</option>'
+            '<option value="redirect">Redirect</option>'
+            '<option value="redirect_copy">Send copy</option>'
             '<option value="reject">Reject</option>'
+            '<option value="ereject">Ereject</option>'
             '<option value="vacation">Vacation</option>'
-            "</select></form></body></html>"
+            '<option value="setflag">Set flags</option>'
+            '<option value="addheader">Add header</option>'
+            '<option value="set">Set variable</option>'
+            '<option value="notify">Notify</option>'
+            "</select>"
+            '<select name="_header[0]">'
+            '<option value="envelope">Envelope</option>'
+            '<option value="body">Body</option>'
+            '<option value="date">Date</option>'
+            '<option value="message">Duplicate</option>'
+            '<option value="spamtest">Spamtest</option>'
+            "</select>"
+            '<select name="_rule_op[0]">'
+            '<option value="regex">regex</option>'
+            '<option value="count-gt">count-gt</option>'
+            '<option value="user">user</option>'
+            '<option value="i;ascii-numeric">i;ascii-numeric</option>'
+            "</select>"
+            '<div id="rule_mime0"></div>'
+            '<div id="rule_index_div0"></div>'
+            '<div id="action_notifyfrom0"></div>'
+            '<select name="_action_interval_type[0]">'
+            '<option value="days">days</option>'
+            '<option value="seconds">seconds</option>'
+            "</select>"
+            "</form></body></html>"
+        )
+
+    def _handle_rule_save(
+        self,
+        user: str,
+        params: dict[str, str],
+        form_multi: dict[str, list[str]],
+    ) -> tuple[int, list[tuple[str, str]], bytes]:
+        set_name = params.get("_set") or self.active_scripts.get(user) or ""
+        if set_name not in self.scripts[user]:
+            return self._json_error(
+                "plugin.managesieve-save", "Filter set not found"
+            )
+        rule_name = params.get("_name", "").strip()
+        if not rule_name:
+            return self._json_error(
+                "plugin.managesieve-save", "Filter name cannot be empty"
+            )
+        fid_raw = params.get("_fid", "")
+        fid = int(fid_raw) if fid_raw.isdigit() else None
+        rules = self._parse_user_rules(user, set_name)
+        for idx, existing in enumerate(rules):
+            if existing.name == rule_name and idx != fid:
+                return self._json_error(
+                    "plugin.managesieve-save",
+                    f"Filter {rule_name!r} already exists",
+                )
+
+        enabled = params.get("_enabled") == "1"
+        join_raw = params.get("_join", "anyof")
+        join = join_raw if join_raw in ("allof", "anyof", "any") else "anyof"
+        tests: list[RuleTest] = []
+        if join != "any":
+            t_idx = 0
+            while f"_header[{t_idx}]" in params:
+                tests.append(self._decode_post_test(t_idx, params, form_multi))
+                t_idx += 1
+
+        actions: list[RuleAction] = []
+        a_idx = 0
+        while f"_action_type[{a_idx}]" in params:
+            actions.append(self._decode_post_action(a_idx, params, form_multi))
+            a_idx += 1
+
+        new_rule = RoundcubeRule(
+            name=rule_name,
+            enabled=enabled,
+            join=join,  # type: ignore[arg-type]
+            tests=tuple(tests),
+            actions=tuple(actions),
+        )
+        if fid is not None and 0 <= fid < len(rules):
+            rules[fid] = new_rule
+            out_fid = fid
+            cmd = "update"
+        else:
+            rules.append(new_rule)
+            out_fid = len(rules) - 1
+            cmd = "add"
+        self._save_user_rules(user, set_name, rules)
+        update_payload = json.dumps(
+            {"name": rule_name, "id": out_fid, "disabled": not enabled}
+        )
+        exec_js = f'parent.managesieve_updatelist("{cmd}",{update_payload});'
+        return self._json_ok("plugin.managesieve-save", exec_js)
+
+    def _decode_post_test(
+        self,
+        idx: int,
+        params: dict[str, str],
+        form_multi: dict[str, list[str]],
+    ) -> RuleTest:
+        hdr_sel = params.get(f"_header[{idx}]", "")
+        op_raw = params.get(f"_rule_op[{idx}]", "is")
+        not_flag = op_raw.startswith("not")
+        match_type = op_raw[3:] if not_flag else op_raw
+        comp = params.get(f"_rule_comp[{idx}]", "")
+        targets = tuple(form_multi.get(f"_rule_target[{idx}][]", []))
+
+        if hdr_sel == "size":
+            dir_raw = params.get(f"_rule_size_op[{idx}]", "over")
+            unit_raw = params.get(f"_rule_size_item[{idx}]", "")
+            val = int(params.get(f"_rule_size_target[{idx}]", "0") or "0")
+            return SizeTest(
+                direction="under" if dir_raw == "under" else "over",
+                size_value=val,
+                unit=unit_raw if unit_raw in ("", "K", "M", "G") else "",  # type: ignore[arg-type]
+            )
+        if hdr_sel == "spamtest":
+            return SpamtestTest(
+                op=params.get(f"_rule_spamtest_op[{idx}]", ""),
+                target=params.get(f"_rule_spamtest_target[{idx}]", "0"),
+            )
+        if hdr_sel == "message":
+            msg_op = params.get(f"_rule_message[{idx}]", "duplicate")
+            return DuplicateTest(
+                not_flag=msg_op.startswith("not"),
+                handle=params.get(f"_rule_duplicate_handle[{idx}]", ""),
+                header=params.get(f"_rule_duplicate_header[{idx}]", ""),
+                uniqueid=params.get(f"_rule_duplicate_uniqueid[{idx}]", ""),
+                seconds=params.get(f"_rule_duplicate_seconds[{idx}]", ""),
+                last=f"_rule_duplicate_last[{idx}]" in params,
+            )
+        if hdr_sel == "body":
+            tr = params.get(f"_rule_trans[{idx}]", "text")
+            ct = params.get(f"_rule_trans_type[{idx}]", "")
+            return BodyTest(
+                patterns=targets,
+                transform=tr if tr in ("text", "raw", "content") else "text",  # type: ignore[arg-type]
+                content_types=(
+                    tuple(c.strip() for c in ct.split(",") if c.strip())
+                    if ct
+                    else ()
+                ),
+                match_type=match_type,
+                comparator=comp,
+                not_flag=not_flag,
+            )
+        if hdr_sel in ("date", "currentdate"):
+            idx_s = params.get(f"_rule_index[{idx}]", "")
+            return DateTest(
+                is_currentdate=(hdr_sel == "currentdate"),
+                header=params.get(f"_rule_date_header[{idx}]", "Date"),
+                part=params.get(f"_rule_date_part[{idx}]", "date"),
+                patterns=targets,
+                match_type=match_type,
+                comparator=comp,
+                not_flag=not_flag,
+                index=int(idx_s) if idx_s.isdigit() else None,
+                index_last=f"_rule_index_last[{idx}]" in params,
+            )
+        if hdr_sel == "string":
+            return StringTest(
+                sources=tuple(form_multi.get(f"_custom_var[{idx}][]", [])),
+                patterns=targets,
+                match_type=match_type,
+                comparator=comp,
+                not_flag=not_flag,
+            )
+        headers = (
+            tuple(form_multi.get(f"_custom_header[{idx}][]", []))
+            if hdr_sel == "..."
+            else (hdr_sel,)
+        )
+        m_part = params.get(f"_rule_mime_part[{idx}]", "")
+        m_type = params.get(f"_rule_mime_type[{idx}]", "")
+        m_param = tuple(form_multi.get(f"_rule_mime_param[{idx}][]", []))
+        if match_type == "exists":
+            return ExistsTest(
+                headers=headers,
+                not_flag=not_flag,
+                mime_part=m_part,
+                mime_type=m_type,
+                mime_param=m_param,
+            )
+        mod = params.get(f"_rule_mod[{idx}]", "")
+        idx_s = params.get(f"_rule_index[{idx}]", "")
+        if mod in ("address", "envelope"):
+            return AddressTest(
+                kind=mod,  # type: ignore[arg-type]
+                headers=headers,
+                patterns=targets,
+                address_part=params.get(f"_rule_mod_type[{idx}]", "all"),
+                match_type=match_type,
+                comparator=comp,
+                not_flag=not_flag,
+                index=int(idx_s) if idx_s.isdigit() else None,
+                index_last=f"_rule_index_last[{idx}]" in params,
+            )
+        return HeaderTest(
+            headers=headers,
+            patterns=targets,
+            match_type=match_type,
+            comparator=comp,
+            not_flag=not_flag,
+            index=int(idx_s) if idx_s.isdigit() else None,
+            index_last=f"_rule_index_last[{idx}]" in params,
+            mime_part=m_part,
+            mime_type=m_type,
+            mime_param=m_param,
+        )
+
+    def _decode_post_action(
+        self,
+        idx: int,
+        params: dict[str, str],
+        form_multi: dict[str, list[str]],
+    ) -> RuleAction:
+        atype = params.get(f"_action_type[{idx}]", "keep")
+        if atype in ("fileinto", "fileinto_copy"):
+            raw_mb = params.get(f"_action_mailbox[{idx}]", "INBOX")
+            return FileintoAction(
+                mailbox=decode_utf7_imap(raw_mb),
+                copy=(atype == "fileinto_copy"),
+            )
+        if atype in ("redirect", "redirect_copy"):
+            tgt = params.get(f"_action_target[{idx}]", "")
+            dom = params.get(f"_action_target_domain[{idx}]", "")
+            return RedirectAction(
+                address=f"{tgt}@{dom}" if dom else tgt,
+                copy=(atype == "redirect_copy"),
+            )
+        if atype in ("reject", "ereject"):
+            return RejectAction(
+                reason=params.get(f"_action_target_area[{idx}]", ""),
+                is_ereject=(atype == "ereject"),
+            )
+        if atype in ("keep", "discard", "stop"):
+            return SimpleAction(kind=atype)  # type: ignore[arg-type]
+        if atype in ("setflag", "addflag", "removeflag"):
+            return FlagAction(
+                kind=atype,  # type: ignore[arg-type]
+                flags=tuple(form_multi.get(f"_action_flags[{idx}][]", [])),
+            )
+        if atype == "addheader":
+            return AddheaderAction(
+                name=params.get(f"_action_addheader_name[{idx}]", ""),
+                value=params.get(f"_action_addheader_value[{idx}]", ""),
+                last=params.get(f"_action_addheader_pos[{idx}]", "") == "last",
+            )
+        if atype == "deleteheader":
+            return DeleteheaderAction(
+                name=params.get(f"_action_delheader_name[{idx}]", ""),
+                patterns=tuple(
+                    form_multi.get(f"_action_delheader_value[{idx}][]", [])
+                ),
+                match_type=params.get(f"_action_delheader_op[{idx}]", "is"),
+                comparator=params.get(f"_action_delheader_comp[{idx}]", ""),
+                index=params.get(f"_action_delheader_index[{idx}]", ""),
+                last=params.get(f"_action_delheader_pos[{idx}]", "") == "last",
+            )
+        if atype == "vacation":
+            itype = params.get(f"_action_interval_type[{idx}]", "days")
+            return VacationAction(
+                reason=params.get(f"_action_reason[{idx}]", ""),
+                subject=params.get(f"_action_subject[{idx}]", ""),
+                from_addr=params.get(f"_action_from[{idx}]", ""),
+                addresses=tuple(
+                    form_multi.get(f"_action_addresses[{idx}][]", [])
+                ),
+                interval=params.get(f"_action_interval[{idx}]", ""),
+                interval_type="seconds" if itype == "seconds" else "days",
+            )
+        if atype == "set":
+            return SetAction(
+                name=params.get(f"_action_varname[{idx}]", ""),
+                value=params.get(f"_action_varvalue[{idx}]", ""),
+                modifiers=tuple(
+                    form_multi.get(f"_action_varmods[{idx}][]", [])
+                ),
+            )
+        if atype == "notify":
+            return NotifyAction(
+                method=params.get(f"_action_notifymethod[{idx}]", "mailto"),
+                target=params.get(f"_action_notifytarget[{idx}]", ""),
+                message=params.get(f"_action_notifymessage[{idx}]", ""),
+                from_addr=params.get(f"_action_notifyfrom[{idx}]", ""),
+                importance=params.get(f"_action_notifyimportance[{idx}]", "2"),
+                options=tuple(
+                    form_multi.get(f"_action_notifyoption[{idx}][]", [])
+                ),
+            )
+        return SimpleAction(kind="keep")
+
+    def _render_rule_form_html(self, user: str, set_name: str, fid: int) -> str:
+        rules = self._parse_user_rules(user, set_name)
+        rule = rules[fid]
+        checked = ' checked="checked"' if rule.enabled else ""
+        join_opts = "".join(
+            f'<option value="{v}"'
+            f"{' selected="selected"' if rule.join == v else ''}>{v}</option>"
+            for v in ("allof", "anyof", "any")
+        )
+        tests_html = ""
+        if rule.join != "any":
+            for i, t in enumerate(rule.tests):
+                if isinstance(t, HeaderTest):
+                    hdrs = "\n".join(html.escape(h) for h in t.headers)
+                    pats = "\n".join(html.escape(p) for p in t.patterns)
+                    op = ("not" if t.not_flag else "") + t.match_type
+                    tests_html += (
+                        f'<select name="_header[{i}]">'
+                        '<option value="..." selected="selected">...</option>'
+                        "</select>"
+                        f'<textarea data-type="list" '
+                        f'name="_custom_header[{i}]">{hdrs}</textarea>'
+                        f'<select name="_rule_op[{i}]">'
+                        f'<option value="{html.escape(op)}" '
+                        f'selected="selected">{html.escape(op)}</option>'
+                        "</select>"
+                        f'<textarea data-type="list" '
+                        f'name="_rule_target[{i}]">{pats}</textarea>'
+                    )
+        actions_html = ""
+        for i, a in enumerate(rule.actions):
+            if isinstance(a, FileintoAction):
+                at = "fileinto_copy" if a.copy else "fileinto"
+                actions_html += (
+                    f'<select name="_action_type[{i}]">'
+                    f'<option value="{at}" selected="selected">{at}</option>'
+                    "</select>"
+                    f'<input type="text" name="_action_mailbox[{i}]" '
+                    f'value="{html.escape(encode_utf7_imap(a.mailbox))}" />'
+                )
+            elif isinstance(a, SimpleAction):
+                actions_html += (
+                    f'<select name="_action_type[{i}]">'
+                    f'<option value="{a.kind}" '
+                    f'selected="selected">{a.kind}</option>'
+                    "</select>"
+                )
+        return (
+            "<html><body><form name='filterform'>"
+            f'<input type="text" name="_name" '
+            f'value="{html.escape(rule.name)}" />'
+            f'<input type="checkbox" name="_enabled" value="1"{checked} />'
+            f'<select name="_join">{join_opts}</select>'
+            f"{tests_html}{actions_html}"
+            "</form></body></html>"
         )

@@ -15,6 +15,7 @@ from roundcube_managesieve_bridge.security import is_loopback_host
 
 TlsMode = Literal["auto", "custom", "disabled"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
+RawEditorFallback = Literal["rules", "disabled"]
 
 APP_DIR_NAME = "roundcube-managesieve-bridge"
 
@@ -65,6 +66,7 @@ class BridgeConfig:
     upstream_ca_bundle: Path | None = None
     sieve_extensions: tuple[str, ...] = DEFAULT_SIEVE_EXTENSIONS
     probe_extensions: bool = True
+    raw_editor_fallback: RawEditorFallback = "rules"
     max_script_size: int = 1_048_576
     request_timeout: float = 30.0
     idle_timeout: float = 1800.0
@@ -204,6 +206,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Probe Roundcube filter UI post-login for extensions.",
     )
     parser.add_argument(
+        "--raw-editor-fallback",
+        choices=("rules", "disabled"),
+        default=None,
+        help=(
+            "Fallback when Roundcube raw editor is disabled (default: rules)."
+        ),
+    )
+    parser.add_argument(
         "--max-script-size",
         type=int,
         default=None,
@@ -305,6 +315,10 @@ def _validate_config(config: BridgeConfig) -> None:
         raise ConfigError("max_connections must be positive.")
     if config.log_level not in ("DEBUG", "INFO", "WARNING", "ERROR"):
         raise ConfigError(f"Invalid log_level: {config.log_level!r}")
+    if config.raw_editor_fallback not in ("rules", "disabled"):
+        raise ConfigError(
+            f"Invalid raw_editor_fallback: {config.raw_editor_fallback!r}"
+        )
 
 
 def load_config(argv: Sequence[str] | None = None) -> BridgeConfig:
@@ -372,6 +386,12 @@ def load_config(argv: Sequence[str] | None = None) -> BridgeConfig:
         sieve_extensions=extensions,
         probe_extensions=bool(
             _pick(args.probe_extensions, toml_data, "probe_extensions", True)
+        ),
+        raw_editor_fallback=_pick(
+            args.raw_editor_fallback,
+            toml_data,
+            "raw_editor_fallback",
+            "rules",
         ),
         max_script_size=int(
             _pick(args.max_script_size, toml_data, "max_script_size", 1_048_576)

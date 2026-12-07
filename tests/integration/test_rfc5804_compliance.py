@@ -382,8 +382,16 @@ async def test_session_error_mappings_from_backend(tmp_path: Path) -> None:
         await server_err.stop()
 
     mock_noraw = MockRoundcubeServer(raw_sieve_editor=False)
+    cfg_disabled = BridgeConfig(
+        roundcube_url=mock_noraw.base_url,
+        listen_host="127.0.0.1",
+        listen_port=0,
+        tls_mode="disabled",
+        allow_insecure_auth=True,
+        raw_editor_fallback="disabled",
+    )
     server_noraw = ManageSieveServer(
-        config=cfg,
+        config=cfg_disabled,
         backend_factory=lambda c: RoundcubeClient(
             c, transport=mock_noraw.make_transport()
         ),

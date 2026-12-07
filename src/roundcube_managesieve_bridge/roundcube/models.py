@@ -14,6 +14,24 @@ class ScriptSet:
 
 
 @dataclass(frozen=True, slots=True)
+class RuleSummary:
+    """Represents a single filter rule entry in a Roundcube script set."""
+
+    fid: int
+    name: str
+    disabled: bool
+
+
+@dataclass(frozen=True, slots=True)
+class FormCapabilities:
+    """Capabilities extracted from Roundcube's filter editor HTML."""
+
+    extensions: frozenset[str] = frozenset()
+    redirect_domains: tuple[str, ...] = ()
+    notify_methods: tuple[str, ...] = ("mailto",)
+
+
+@dataclass(frozen=True, slots=True)
 class SieveDiagnostic:
     """Represents a Sieve compiler diagnostic reported by Roundcube."""
 

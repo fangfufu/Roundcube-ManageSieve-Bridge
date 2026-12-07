@@ -43,6 +43,9 @@ from roundcube_managesieve_bridge.roundcube.errors import (
     SieveSyntaxError,
 )
 from roundcube_managesieve_bridge.security import SecretCredentials
+from roundcube_managesieve_bridge.sieve.lowering import (
+    ROUNDCUBE_FORM_EXTENSIONS,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -306,6 +309,7 @@ class ManageSieveSession:
         backend = self._backend_factory(self._config)
         try:
             await backend.authenticate(creds)
+            probed: set[str] | None = None
             if self._config.probe_extensions:
                 try:
                     probed = await backend.probe_extensions()
@@ -320,6 +324,16 @@ class ManageSieveSession:
                         "Extension probing failed; keeping baseline",
                         exc_info=True,
                     )
+            if (
+                not backend.env.raw_sieve_editor
+                and self._config.raw_editor_fallback == "rules"
+            ):
+                allowed = ROUNDCUBE_FORM_EXTENSIONS
+                if probed is not None:
+                    allowed = allowed & frozenset(probed)
+                self._extensions = [
+                    ext for ext in self._extensions if ext.lower() in allowed
+                ]
         except RoundcubeAuthError:
             creds.wipe()
             await backend.close()

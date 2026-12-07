@@ -5,9 +5,9 @@ from __future__ import annotations
 import logging
 import secrets
 import ssl
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Protocol, TypeVar
-from urllib.parse import urljoin, urlparse, urlunparse
+from urllib.parse import urlencode, urljoin, urlparse, urlunparse
 
 import httpx
 
@@ -24,21 +24,35 @@ from roundcube_managesieve_bridge.roundcube.errors import (
     SieveSyntaxError,
 )
 from roundcube_managesieve_bridge.roundcube.models import (
+    FormCapabilities,
     JsonActionResponse,
     RoundcubeEnv,
+    RuleSummary,
     ScriptSet,
+    SieveDiagnostic,
 )
 from roundcube_managesieve_bridge.roundcube.parser import (
     is_login_form_page,
     parse_filter_sets,
+    parse_form_capabilities,
     parse_json_response,
     parse_login_page,
     parse_raw_script_textarea,
-    parse_sieve_extensions,
+    parse_rule_list_from_exec,
 )
 from roundcube_managesieve_bridge.security import (
     SecretCredentials,
     is_loopback_host,
+)
+from roundcube_managesieve_bridge.sieve import (
+    ROUNDCUBE_FORM_EXTENSIONS,
+    LoweringContext,
+    RoundcubeRule,
+    SieveCompileError,
+    compile_sieve_to_rules,
+    encode_rule_form,
+    parse_filter_form_html,
+    serialise_rules_to_sieve,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -47,6 +61,9 @@ _T = TypeVar("_T")
 
 class UpstreamBackend(Protocol):
     """Protocol implemented by the Roundcube adapter for session tests."""
+
+    @property
+    def env(self) -> RoundcubeEnv: ...
 
     async def authenticate(self, credentials: SecretCredentials) -> None: ...
 
@@ -95,6 +112,7 @@ class RoundcubeClient:
         self._base_url = _normalise_base_url(config.roundcube_url)
         self._active_base_url = self._base_url
         self._env = RoundcubeEnv()
+        self._form_caps: FormCapabilities | None = None
         self._credentials: SecretCredentials | None = None
 
         verify: ssl.SSLContext | bool = True
@@ -129,6 +147,7 @@ class RoundcubeClient:
         self._credentials = credentials
         self._http.cookies.clear()
         self._active_base_url = self._base_url
+        self._form_caps = None
 
         try:
             login_resp = await self._http.get(
@@ -244,23 +263,29 @@ class RoundcubeClient:
     async def _post_json(
         self,
         action: str,
-        data: dict[str, str],
+        data: Mapping[str, str] | Sequence[tuple[str, str]],
         task: str = "settings",
     ) -> JsonActionResponse:
         token = self._env.request_token or ""
-        payload = {
-            **data,
-            "_task": task,
-            "_action": action,
-            "_remote": "1",
-            "_token": token,
-        }
+        base_items = (
+            list(data.items()) if isinstance(data, Mapping) else list(data)
+        )
+        payload: list[tuple[str, str]] = [
+            *base_items,
+            ("_task", task),
+            ("_action", action),
+            ("_remote", "1"),
+            ("_token", token),
+        ]
         try:
             resp = await self._http.post(
                 self._active_base_url,
                 params={"_task": task, "_action": action},
-                data=payload,
-                headers={"X-Roundcube-Request": token},
+                content=urlencode(payload),
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "X-Roundcube-Request": token,
+                },
             )
         except httpx.HTTPError as exc:
             raise RoundcubeError(f"Roundcube POST failed: {exc}") from exc
@@ -335,6 +360,9 @@ class RoundcubeClient:
                     }
                 )
                 return parse_raw_script_textarea(resp.text)
+
+            if self._config.raw_editor_fallback == "rules":
+                return await self._get_script_via_rules(name)
 
             raise RawEditorDisabledError(
                 "Roundcube raw Sieve editor and download are disabled"
@@ -412,6 +440,250 @@ class RoundcubeClient:
             )
             raise RoundcubeError(msg)
 
+    async def _ensure_form_caps(self) -> FormCapabilities:
+        if self._form_caps is not None:
+            return self._form_caps
+        resp = await self._get_html(
+            {
+                "_task": "settings",
+                "_action": "plugin.managesieve-action",
+                "_framed": "1",
+                "_nav": "hide",
+            }
+        )
+        self._form_caps = parse_form_capabilities(resp.text)
+        return self._form_caps
+
+    async def _compile_for_roundcube(self, body: str) -> list[RoundcubeRule]:
+        caps = await self._ensure_form_caps()
+        exts = set(caps.extensions & ROUNDCUBE_FORM_EXTENSIONS)
+        exts.update({"comparator-i;octet", "comparator-i;ascii-casemap"})
+        if "imap4flags" in exts:
+            exts.add("imapflags")
+        if "enotify" in exts:
+            exts.add("notify")
+        ctx = LoweringContext(
+            supported_extensions=frozenset(exts),
+            disabled_actions=self._env.disabled_actions,
+            redirect_domains=caps.redirect_domains,
+            notify_methods=caps.notify_methods,
+        )
+        try:
+            return compile_sieve_to_rules(body, ctx)
+        except SieveCompileError as exc:
+            diag = SieveDiagnostic(line=exc.line, message=exc.message)
+            raise SieveSyntaxError([diag], str(exc)) from exc
+
+    async def _list_rules(self, name: str) -> list[RuleSummary]:
+        res = await self._post_json(
+            "plugin.managesieve-action",
+            {"_act": "list", "_set": name},
+        )
+        return parse_rule_list_from_exec(res.exec_js)
+
+    async def _fetch_rule_form(
+        self, name: str, fid: int, default_name: str
+    ) -> RoundcubeRule:
+        resp = await self._get_html(
+            {
+                "_task": "settings",
+                "_action": "plugin.managesieve-action",
+                "_framed": "1",
+                "_nav": "hide",
+                "_set": name,
+                "_fid": str(fid),
+            }
+        )
+        return parse_filter_form_html(resp.text, default_name=default_name)
+
+    async def _get_script_via_rules(self, name: str) -> str:
+        summaries = await self._list_rules(name)
+        if not summaries:
+            return ""
+        rules = [
+            await self._fetch_rule_form(name, item.fid, item.name)
+            for item in summaries
+        ]
+        return serialise_rules_to_sieve(rules)
+
+    async def _save_rule(
+        self,
+        name: str,
+        rule: RoundcubeRule,
+        *,
+        fid: int | None = None,
+    ) -> None:
+        caps = await self._ensure_form_caps()
+        pairs = encode_rule_form(
+            name,
+            rule,
+            fid=fid,
+            redirect_domains=caps.redirect_domains,
+        )
+        res = await self._post_json("plugin.managesieve-save", pairs)
+        has_error = any(
+            lvl in ("error", "warning") for _, lvl in res.display_messages
+        )
+        ok_exec = (
+            'managesieve_updatelist("add"' in res.exec_js
+            or 'managesieve_updatelist("update"' in res.exec_js
+        )
+        if has_error or not ok_exec:
+            msg = (
+                res.display_messages[0][0]
+                if res.display_messages
+                else f"Unable to save rule {rule.name!r}"
+            )
+            raise RoundcubeError(msg)
+
+    async def _delete_rule(self, name: str, fid: int) -> None:
+        res = await self._post_json(
+            "plugin.managesieve-action",
+            {"_act": "delete", "_set": name, "_fid": str(fid)},
+        )
+        if 'managesieve_updatelist("del"' not in res.exec_js:
+            msg = (
+                res.display_messages[0][0]
+                if res.display_messages
+                else f"Unable to delete rule {fid}"
+            )
+            raise RoundcubeError(msg)
+
+    async def _copy_set(self, source: str, target: str) -> None:
+        res = await self._post_json(
+            "plugin.managesieve-save",
+            {
+                "_newset": "1",
+                "_name": target,
+                "_from": "set",
+                "_copy": source,
+            },
+        )
+        if 'managesieve_updatelist("setadd"' not in res.exec_js:
+            msg = (
+                res.display_messages[0][0]
+                if res.display_messages
+                else "Unable to copy filter set"
+            )
+            raise RoundcubeError(msg)
+
+    async def _populate_set_rules(
+        self, name: str, rules: list[RoundcubeRule]
+    ) -> None:
+        for rule in rules:
+            await self._save_rule(name, rule, fid=None)
+
+    async def _sync_rules_in_place(
+        self, name: str, rules: list[RoundcubeRule]
+    ) -> None:
+        existing = await self._list_rules(name)
+        for fid in range(len(existing) - 1, len(rules) - 1, -1):
+            await self._delete_rule(name, fid)
+
+        overlap = min(len(existing), len(rules))
+        current_names = [item.name for item in existing[:overlap]]
+        for idx in range(overlap):
+            desired = rules[idx]
+            # Avoid Roundcube 'ruleexist' error if desired.name is currently
+            # held by a later slot that has not been updated yet.
+            for later in range(idx + 1, overlap):
+                if current_names[later] == desired.name:
+                    temp_rule_name = f"__rcb_ren_{secrets.token_hex(4)}"
+                    later_rule = await self._fetch_rule_form(
+                        name, later, current_names[later]
+                    )
+                    renamed = RoundcubeRule(
+                        name=temp_rule_name,
+                        enabled=later_rule.enabled,
+                        join=later_rule.join,
+                        tests=later_rule.tests,
+                        actions=later_rule.actions,
+                    )
+                    await self._save_rule(name, renamed, fid=later)
+                    current_names[later] = temp_rule_name
+            await self._save_rule(name, desired, fid=idx)
+            current_names[idx] = desired.name
+
+        for idx in range(overlap, len(rules)):
+            await self._save_rule(name, rules[idx], fid=None)
+
+    async def _put_script_via_rules(
+        self,
+        name: str,
+        body: str,
+        sets: list[ScriptSet],
+    ) -> None:
+        rules = await self._compile_for_roundcube(body)
+        existing_set = next((s for s in sets if s.name == name), None)
+
+        if existing_set is None:
+            if "new_set" in self._env.disabled_actions:
+                raise RoundcubeError(
+                    "Unable to create new script: new_set is disabled in "
+                    "Roundcube"
+                )
+            await self._create_empty_set(name)
+            try:
+                await self._populate_set_rules(name, rules)
+            except Exception:
+                try:
+                    await self._delete_raw(name)
+                except Exception:
+                    _LOGGER.debug(
+                        "Rollback delete failed for %r", name, exc_info=True
+                    )
+                raise
+            return
+
+        can_stage = (
+            not self._env.no_set_list
+            and "new_set" not in self._env.disabled_actions
+            and "delete_set" not in self._env.disabled_actions
+            and (
+                not existing_set.active
+                or "enable_disable_set" not in self._env.disabled_actions
+            )
+        )
+        if not can_stage:
+            await self._sync_rules_in_place(name, rules)
+            return
+
+        temp_name = f"__rcbridge_tmp_{secrets.token_hex(6)}"
+        try:
+            await self._create_empty_set(temp_name)
+        except RoundcubeError:
+            _LOGGER.debug(
+                "Staging set creation failed; falling back to in-place sync",
+                exc_info=True,
+            )
+            await self._sync_rules_in_place(name, rules)
+            return
+
+        try:
+            await self._populate_set_rules(temp_name, rules)
+            if existing_set.active:
+                await self._set_active_raw(temp_name)
+                await self._delete_raw(name)
+                await self._copy_set(temp_name, name)
+                await self._set_active_raw(name)
+                await self._delete_raw(temp_name)
+            else:
+                await self._delete_raw(name)
+                await self._copy_set(temp_name, name)
+                await self._delete_raw(temp_name)
+        except Exception:
+            try:
+                sets_now = await self._list_scripts_once()
+                if any(s.name == temp_name for s in sets_now) and any(
+                    s.name == name for s in sets_now
+                ):
+                    await self._delete_raw(temp_name)
+            except Exception:
+                _LOGGER.debug(
+                    "Cleanup delete failed for %r", temp_name, exc_info=True
+                )
+            raise
+
     async def put_script(self, name: str, body: str) -> None:
         """Upload or overwrite Sieve script *name* atomically."""
         if len(name) == 0 or len(name) > 128:
@@ -422,6 +694,9 @@ class RoundcubeClient:
         async def _op() -> None:
             sets = await self._list_scripts_once()
             if not self._env.raw_sieve_editor:
+                if self._config.raw_editor_fallback == "rules":
+                    await self._put_script_via_rules(name, body, sets)
+                    return
                 raise RawEditorDisabledError(
                     "Roundcube raw Sieve editor is disabled on server"
                 )
@@ -450,9 +725,30 @@ class RoundcubeClient:
         async def _op() -> None:
             await self._list_scripts_once()
             if not self._env.raw_sieve_editor:
-                raise RawEditorDisabledError(
-                    "Roundcube raw Sieve editor is disabled on server"
-                )
+                if self._config.raw_editor_fallback != "rules":
+                    raise RawEditorDisabledError(
+                        "Roundcube raw Sieve editor is disabled on server"
+                    )
+                rules = await self._compile_for_roundcube(body)
+                if (
+                    "new_set" in self._env.disabled_actions
+                    or "delete_set" in self._env.disabled_actions
+                ):
+                    return
+                temp_name = f"__rcbridge_chk_{secrets.token_hex(6)}"
+                await self._create_empty_set(temp_name)
+                try:
+                    await self._populate_set_rules(temp_name, rules)
+                finally:
+                    try:
+                        await self._delete_raw(temp_name)
+                    except Exception:
+                        _LOGGER.debug(
+                            "Cleanup delete failed for %r",
+                            temp_name,
+                            exc_info=True,
+                        )
+                return
             if (
                 "new_set" in self._env.disabled_actions
                 or "delete_set" in self._env.disabled_actions
@@ -581,15 +877,9 @@ class RoundcubeClient:
         """Inspect Roundcube's filter editor HTML for Sieve extensions."""
 
         async def _op() -> set[str]:
-            resp = await self._get_html(
-                {
-                    "_task": "settings",
-                    "_action": "plugin.managesieve-action",
-                    "_framed": "1",
-                    "_nav": "hide",
-                }
-            )
-            return parse_sieve_extensions(resp.text)
+            self._form_caps = None
+            caps = await self._ensure_form_caps()
+            return set(caps.extensions)
 
         return await self._with_relogin(_op)
 
